@@ -208,7 +208,7 @@ function App() {
                 </div>
                 <div>
                   <h3 className="text-xs font-bold text-white/80">音量調整</h3>
-                  <p className="text-[11px] text-white/40 mt-1">タスクバーの上でマウスホイールを回転するか、音量バーをクリックして調整できます。</p>
+                  <p className="text-[11px] text-white/40 mt-1">タスクバー上でマウスホイールを回すか、タッチパッドを2本指で上下にスワイプします。音量バーのクリックでも調整できます。</p>
                 </div>
               </div>
 

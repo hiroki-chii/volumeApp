@@ -1,3 +1,5 @@
+mod touchpad;
+
 use std::{
     fs,
     mem::size_of,
@@ -34,9 +36,8 @@ use windows::{
             HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
             WindowsAndMessaging::{
                 CallNextHookEx, DispatchMessageW, GetCursorPos, GetMessageW, GetWindowRect,
-            SetWindowsHookExW, TranslateMessage, HHOOK, MSLLHOOKSTRUCT, MSG,
-            WH_MOUSE_LL, WM_MBUTTONDOWN,
-            WM_MOUSEWHEEL,
+                SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, MSLLHOOKSTRUCT, MSG,
+                WH_MOUSE_LL, WM_MBUTTONDOWN, WM_MOUSEWHEEL,
             },
         },
     },
@@ -324,17 +325,18 @@ fn apply_current_audio(app: &AppHandle) {
     }
 }
 
-fn change_volume_from_hook(app: &AppHandle, increase: bool) {
+fn change_volume_by_steps(app: &AppHandle, steps: i32) {
     let state = app.state::<Arc<AppState>>();
-    let step = state.settings.lock().expect("settings lock poisoned").step;
+    let step = state
+        .settings
+        .lock()
+        .expect("settings lock poisoned")
+        .step
+        .clamp(1, 10) as i32;
     let audio = {
         let mut audio = state.audio.lock().expect("audio state lock poisoned");
-        let rounded = ((audio.volume as i16 + step as i16 / 2) / step as i16) * step as i16;
-        audio.volume = if increase {
-            (rounded + step as i16).min(100) as u8
-        } else {
-            (rounded - step as i16).max(0) as u8
-        };
+        let rounded = ((i32::from(audio.volume) + step / 2) / step) * step;
+        audio.volume = (rounded + step * steps).clamp(0, 100) as u8;
         audio.muted = false;
         audio.clone()
     };
@@ -365,7 +367,7 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
                     WM_MOUSEWHEEL => {
                         let wheel_delta = ((mouse.mouseData >> 16) as i16) as i32;
                         if wheel_delta != 0 {
-                            change_volume_from_hook(app, wheel_delta > 0);
+                            change_volume_by_steps(app, wheel_delta.signum());
                         }
                     }
                     WM_MBUTTONDOWN => toggle_mute_from_hook(app),
@@ -377,25 +379,39 @@ unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) 
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
 }
 
-fn start_mouse_hook(app: AppHandle) {
-    if HOOK_APP.set(app).is_err() {
+fn start_input_monitor(app: AppHandle) {
+    if HOOK_APP.set(app.clone()).is_err() {
         return;
     }
-    thread::spawn(|| unsafe {
+    thread::spawn(move || unsafe {
         let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-        let hook: HHOOK = match SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0) {
-            Ok(hook) => hook,
-            Err(error) => {
-                eprintln!("Unable to install mouse hook: {error}");
-                return;
-            }
-        };
-        let mut message = MSG::default();
-        while GetMessageW(&mut message, None, 0, 0).as_bool() {
-            let _ = TranslateMessage(&message);
-            DispatchMessageW(&message);
+        let hook = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_hook), None, 0)
+            .inspect_err(|error| eprintln!("Unable to install mouse hook: {error}"))
+            .ok();
+        let mut touchpad = touchpad::TouchpadInput::new()
+            .inspect_err(|error| eprintln!("Unable to register touchpad input: {error}"))
+            .ok();
+        if hook.is_none() && touchpad.is_none() {
+            return;
         }
-        let _ = hook;
+
+        let mut message = MSG::default();
+        while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            if let Some(steps) = touchpad
+                .as_mut()
+                .and_then(|input| input.handle_message(&message))
+            {
+                if steps != 0 {
+                    change_volume_by_steps(&app, steps);
+                }
+            } else {
+                let _ = TranslateMessage(&message);
+                DispatchMessageW(&message);
+            }
+        }
+        if let Some(hook) = hook {
+            let _ = UnhookWindowsHookEx(hook);
+        }
     });
 }
 
@@ -527,7 +543,7 @@ pub fn run() {
                     }
                 }
             });
-            start_mouse_hook(handle);
+            start_input_monitor(handle);
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
