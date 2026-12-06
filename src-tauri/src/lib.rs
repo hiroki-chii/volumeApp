@@ -46,7 +46,7 @@ use windows::{
 const OSD_WIDTH: i32 = 300;
 const OSD_HEIGHT: i32 = 80;
 const PANEL_WIDTH: i32 = 320;
-const PANEL_HEIGHT: i32 = 280;
+const PANEL_HEIGHT: i32 = 384;
 const EDGE_MARGIN: i32 = 20;
 const OSD_BOTTOM_MARGIN: i32 = 0;
 const HIDE_DELAY: Duration = Duration::from_millis(1500);
@@ -54,13 +54,18 @@ const HIDE_DELAY: Duration = Duration::from_millis(1500);
 static HOOK_APP: OnceLock<AppHandle> = OnceLock::new();
 
 #[derive(Clone, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
 struct Settings {
     step: u8,
+    touchpad_boost: u8,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        Self { step: 2 }
+        Self {
+            step: 2,
+            touchpad_boost: 0,
+        }
     }
 }
 
@@ -126,10 +131,12 @@ fn app_settings_path(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 fn load_settings(path: &PathBuf) -> Settings {
-    fs::read_to_string(path)
+    let mut settings: Settings = fs::read_to_string(path)
         .ok()
         .and_then(|contents| serde_json::from_str(&contents).ok())
-        .unwrap_or_default()
+        .unwrap_or_default();
+    settings.touchpad_boost = settings.touchpad_boost.min(touchpad::MAX_CURSOR_BOOST);
+    settings
 }
 
 fn save_settings(path: &PathBuf, settings: &Settings) -> Result<(), String> {
@@ -359,11 +366,12 @@ fn toggle_mute_from_hook(app: &AppHandle) {
 }
 
 unsafe extern "system" fn mouse_hook(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
-    if code >= 0 {
+    let message = wparam.0 as u32;
+    if code >= 0 && matches!(message, WM_MOUSEWHEEL | WM_MBUTTONDOWN) {
         let mouse = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
         if is_point_over_taskbar(mouse.pt) {
             if let Some(app) = HOOK_APP.get() {
-                match wparam.0 as u32 {
+                match message {
                     WM_MOUSEWHEEL => {
                         let wheel_delta = ((mouse.mouseData >> 16) as i16) as i32;
                         if wheel_delta != 0 {
@@ -395,11 +403,17 @@ fn start_input_monitor(app: AppHandle) {
             return;
         }
 
+        let state = app.state::<Arc<AppState>>();
         let mut message = MSG::default();
         while GetMessageW(&mut message, None, 0, 0).0 > 0 {
+            let boost_level = state
+                .settings
+                .lock()
+                .expect("settings lock poisoned")
+                .touchpad_boost;
             if let Some(steps) = touchpad
                 .as_mut()
-                .and_then(|input| input.handle_message(&message))
+                .and_then(|input| input.handle_message(&message, boost_level))
             {
                 if steps != 0 {
                     change_volume_by_steps(&app, steps);
@@ -413,6 +427,19 @@ fn start_input_monitor(app: AppHandle) {
             let _ = UnhookWindowsHookEx(hook);
         }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Settings;
+
+    #[test]
+    fn existing_settings_keep_the_volume_step_and_default_to_no_boost() {
+        let settings: Settings = serde_json::from_str(r#"{"step":5}"#).unwrap();
+        assert_eq!(settings.step, 5);
+        assert_eq!(settings.touchpad_boost, 0);
+        assert_eq!(serde_json::to_value(settings).unwrap()["touchpadBoost"], 0);
+    }
 }
 
 #[tauri::command]
@@ -452,16 +479,16 @@ fn get_settings(state: State<'_, Arc<AppState>>) -> Settings {
 
 #[tauri::command]
 fn set_setting(state: State<'_, Arc<AppState>>, key: String, value: u8) -> Result<Settings, String> {
-    if key != "step" {
-        return Err("Unknown setting".to_string());
+    let mut settings = state.settings.lock().expect("settings lock poisoned");
+    let mut updated = settings.clone();
+    match key.as_str() {
+        "step" => updated.step = value.clamp(1, 10),
+        "touchpadBoost" => updated.touchpad_boost = value.min(touchpad::MAX_CURSOR_BOOST),
+        _ => return Err("Unknown setting".to_string()),
     }
-    let settings = {
-        let mut settings = state.settings.lock().expect("settings lock poisoned");
-        settings.step = value.clamp(1, 10);
-        settings.clone()
-    };
-    save_settings(&state.settings_path, &settings)?;
-    Ok(settings)
+    save_settings(&state.settings_path, &updated)?;
+    *settings = updated.clone();
+    Ok(updated)
 }
 
 #[tauri::command]

@@ -1,3 +1,5 @@
+mod mouse;
+
 use std::{collections::HashMap, mem::size_of, slice};
 
 use windows::{
@@ -6,15 +8,17 @@ use windows::{
         Devices::HumanInterfaceDevice::{
             HidP_GetCaps, HidP_GetUsageValue, HidP_GetUsages, HidP_GetValueCaps, HidP_Input,
             HIDP_CAPS, HIDP_STATUS_SUCCESS, HIDP_VALUE_CAPS, HID_USAGE_DIGITIZER_TIP_SWITCH,
-            HID_USAGE_DIGITIZER_TOUCH_PAD, HID_USAGE_GENERIC_X, HID_USAGE_GENERIC_Y,
-            HID_USAGE_PAGE_DIGITIZER, HID_USAGE_PAGE_GENERIC, PHIDP_PREPARSED_DATA,
+            HID_USAGE_DIGITIZER_TOUCH_PAD, HID_USAGE_GENERIC_MOUSE, HID_USAGE_GENERIC_X,
+            HID_USAGE_GENERIC_Y, HID_USAGE_PAGE_DIGITIZER, HID_USAGE_PAGE_GENERIC,
+            PHIDP_PREPARSED_DATA,
         },
         Foundation::{HANDLE, HWND},
         UI::{
             Input::{
                 GetRawInputData, GetRawInputDeviceInfoW, RegisterRawInputDevices, HRAWINPUT,
-                RAWINPUTDEVICE, RAWINPUTHEADER, RIDEV_DEVNOTIFY, RIDEV_INPUTSINK, RIDEV_REMOVE,
-                RIDI_PREPARSEDDATA, RID_INPUT, RIM_TYPEHID,
+                RAWINPUTDEVICE, RAWINPUTDEVICE_FLAGS, RAWINPUTHEADER, RAWMOUSE, RIDEV_DEVNOTIFY,
+                RIDEV_INPUTSINK, RIDEV_REMOVE, RIDI_PREPARSEDDATA, RID_INPUT, RIM_TYPEHID,
+                RIM_TYPEMOUSE,
             },
             WindowsAndMessaging::{
                 CreateWindowExW, DefWindowProcW, DestroyWindow, GIDC_REMOVAL, HWND_MESSAGE, MSG,
@@ -28,11 +32,32 @@ const CONFIDENCE: u16 = 0x47;
 const CONTACT_ID: u16 = 0x51;
 const CONTACT_COUNT: u16 = 0x54;
 const STEP_DISTANCE: f64 = 0.05; // Fraction of the touchpad height per volume step.
+const CONTACT_TIMEOUT_MS: u32 = 150;
+const BOOST_PIXELS_PER_PAD_HEIGHT: f64 = 400.0; // Additional travel per boost level.
+const MOUSE_MOTION_WINDOW_MS: u32 = 80;
+const HID_FALLBACK_DELAY_MS: u32 = 32;
+pub(super) const MAX_CURSOR_BOOST: u8 = 3;
 
 pub(super) struct TouchpadInput {
     window: HWND,
     devices: HashMap<isize, Option<TouchpadDevice>>,
     buffer: Vec<usize>,
+    touchpad_mice: Option<mouse::TouchpadMice>,
+    mouse_boost: MouseBoost,
+    motion_source: MotionSource,
+}
+
+fn raw_input_devices(window: HWND, flags: RAWINPUTDEVICE_FLAGS) -> [RAWINPUTDEVICE; 2] {
+    [
+        (HID_USAGE_PAGE_DIGITIZER, HID_USAGE_DIGITIZER_TOUCH_PAD),
+        (HID_USAGE_PAGE_GENERIC, HID_USAGE_GENERIC_MOUSE),
+    ]
+    .map(|(page, usage)| RAWINPUTDEVICE {
+        usUsagePage: page,
+        usUsage: usage,
+        dwFlags: flags,
+        hwndTarget: window,
+    })
 }
 
 impl TouchpadInput {
@@ -54,14 +79,9 @@ impl TouchpadInput {
                 None,
             )?
         };
-        let device = RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_DIGITIZER,
-            usUsage: HID_USAGE_DIGITIZER_TOUCH_PAD,
-            dwFlags: RIDEV_INPUTSINK | RIDEV_DEVNOTIFY,
-            hwndTarget: window,
-        };
+        let devices = raw_input_devices(window, RIDEV_INPUTSINK | RIDEV_DEVNOTIFY);
         if let Err(error) =
-            unsafe { RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32) }
+            unsafe { RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32) }
         {
             let _ = unsafe { DestroyWindow(window) };
             return Err(error);
@@ -70,37 +90,44 @@ impl TouchpadInput {
             window,
             devices: HashMap::new(),
             buffer: Vec::new(),
+            touchpad_mice: None,
+            mouse_boost: MouseBoost::default(),
+            motion_source: MotionSource::default(),
         })
     }
 
-    pub(super) fn handle_message(&mut self, message: &MSG) -> Option<i32> {
+    pub(super) fn handle_message(&mut self, message: &MSG, boost_level: u8) -> Option<i32> {
         if message.hwnd != self.window {
             return None;
         }
         match message.message {
             WM_INPUT => {
-                let steps = if super::cursor_position().is_some_and(super::is_point_over_taskbar) {
-                    self.read_input(HRAWINPUT(message.lParam.0 as _))
-                        .unwrap_or(0)
-                } else {
-                    for device in self.devices.values_mut().flatten() {
-                        device.gesture = Swipe::default();
-                    }
-                    0
-                };
+                let (steps, movement) = self
+                    .read_input(HRAWINPUT(message.lParam.0 as _), message.time, boost_level)
+                    .unwrap_or_default();
                 // Windows uses DefWindowProc to release foreground raw-input message data.
                 unsafe { DefWindowProcW(self.window, WM_INPUT, message.wParam, message.lParam) };
+                mouse::move_pointer_relative(movement);
                 Some(steps)
             }
-            WM_INPUT_DEVICE_CHANGE if message.wParam.0 as u32 == GIDC_REMOVAL => {
-                self.devices.remove(&message.lParam.0);
+            WM_INPUT_DEVICE_CHANGE => {
+                self.touchpad_mice = None;
+                self.motion_source = MotionSource::default();
+                if message.wParam.0 as u32 == GIDC_REMOVAL {
+                    self.devices.remove(&message.lParam.0);
+                }
                 Some(0)
             }
             _ => None,
         }
     }
 
-    fn read_input(&mut self, input: HRAWINPUT) -> Option<i32> {
+    fn read_input(
+        &mut self,
+        input: HRAWINPUT,
+        time: u32,
+        boost_level: u8,
+    ) -> Option<(i32, [i32; 2])> {
         const HEADER_SIZE: usize = size_of::<RAWINPUTHEADER>();
         let mut size = 0;
         if unsafe { GetRawInputData(input, RID_INPUT, None, &mut size, HEADER_SIZE as u32) } != 0 {
@@ -118,13 +145,39 @@ impl TouchpadInput {
                 HEADER_SIZE as u32,
             )
         } as usize;
-        if written < HEADER_SIZE + 8 || written > self.buffer.len() * size_of::<usize>() {
+        if written < HEADER_SIZE || written > self.buffer.len() * size_of::<usize>() {
             return None;
         }
         // The machine-word buffer provides alignment for RAWINPUTHEADER and DWORD fields.
         let header = unsafe { data.cast::<RAWINPUTHEADER>().read() };
-        if header.dwType != RIM_TYPEHID.0 {
+        if boost_level == 0 {
+            self.motion_source = MotionSource::default();
+            self.mouse_boost = MouseBoost::default();
+        }
+        if header.dwType == RIM_TYPEMOUSE.0 {
+            if boost_level == 0 || written < HEADER_SIZE + size_of::<RAWMOUSE>() {
+                return Some((0, [0; 2]));
+            }
+            let mouse = unsafe { data.cast::<u8>().add(HEADER_SIZE).cast::<RAWMOUSE>().read() };
+            return Some((
+                0,
+                self.read_mouse_motion(header.hDevice, &mouse, time, boost_level),
+            ));
+        }
+        if header.dwType != RIM_TYPEHID.0 || written < HEADER_SIZE + 8 {
             return None;
+        }
+        let over_taskbar = super::cursor_position().is_some_and(super::is_point_over_taskbar);
+        for device in self.devices.values_mut().flatten() {
+            if !over_taskbar {
+                device.gesture = Swipe::default();
+            }
+            if boost_level == 0 {
+                device.cursor_boost = CursorBoost::default();
+            }
+        }
+        if !over_taskbar && boost_level == 0 {
+            return Some((0, [0; 2]));
         }
         let payload = unsafe { slice::from_raw_parts_mut(data.cast::<u8>(), written) };
         // RAWHID starts with the report size and report count, followed by all report bytes.
@@ -143,28 +196,157 @@ impl TouchpadInput {
             .entry(header.hDevice.0 as isize)
             .or_insert_with(|| TouchpadDevice::new(header.hDevice))
             .as_mut()?;
-        Some(
-            reports
-                .chunks_exact_mut(report_size)
-                .map(|report| device.read_report(report))
-                .sum(),
-        )
+        let mut steps = 0;
+        let (mut dx, mut dy) = (0i32, 0i32);
+        for report in reports.chunks_exact_mut(report_size) {
+            let (report_steps, [report_dx, report_dy]) =
+                device.read_report(report, over_taskbar, time, boost_level);
+            steps += report_steps;
+            dx = dx.saturating_add(report_dx);
+            dy = dy.saturating_add(report_dy);
+        }
+        Some((steps, self.motion_source.from_hid([dx, dy], time)))
+    }
+
+    fn read_mouse_motion(
+        &mut self,
+        handle: HANDLE,
+        mouse: &RAWMOUSE,
+        time: u32,
+        level: u8,
+    ) -> [i32; 2] {
+        if mouse.lLastX == 0 && mouse.lLastY == 0 {
+            return [0; 2];
+        }
+        let touchpad_mice = self
+            .touchpad_mice
+            .get_or_insert_with(mouse::TouchpadMice::detect);
+        if !touchpad_mice.is_touchpad_motion(handle, mouse) {
+            return [0; 2];
+        }
+        self.motion_source.saw_mouse(time);
+        self.mouse_boost
+            .extra_movement(handle, [mouse.lLastX, mouse.lLastY], level)
+    }
+}
+
+#[derive(Default)]
+struct MotionSource {
+    last_mouse: Option<u32>,
+    pending_hid: Option<HidMovement>,
+}
+
+struct HidMovement {
+    start: u32,
+    last: u32,
+    delta: [i32; 2],
+}
+
+impl MotionSource {
+    fn saw_mouse(&mut self, time: u32) {
+        self.last_mouse = Some(time);
+        self.pending_hid = None;
+    }
+
+    fn from_hid(&mut self, delta: [i32; 2], time: u32) -> [i32; 2] {
+        // Windows may send both reports for one motion. Prefer the movement it turns into mouse input.
+        if delta == [0; 2]
+            || self
+                .last_mouse
+                .is_some_and(|last| time.wrapping_sub(last) <= MOUSE_MOTION_WINDOW_MS)
+        {
+            return [0; 2];
+        }
+        let pending = self.pending_hid.get_or_insert(HidMovement {
+            start: time,
+            last: time,
+            delta: [0; 2],
+        });
+        if time.wrapping_sub(pending.last) > CONTACT_TIMEOUT_MS {
+            *pending = HidMovement {
+                start: time,
+                last: time,
+                delta: [0; 2],
+            };
+        }
+        pending.last = time;
+        for (total, movement) in pending.delta.iter_mut().zip(delta) {
+            *total = total.saturating_add(movement);
+        }
+        if time.wrapping_sub(pending.start) >= HID_FALLBACK_DELAY_MS {
+            std::mem::take(&mut pending.delta)
+        } else {
+            [0; 2]
+        }
     }
 }
 
 impl Drop for TouchpadInput {
     fn drop(&mut self) {
-        let device = RAWINPUTDEVICE {
-            usUsagePage: HID_USAGE_PAGE_DIGITIZER,
-            usUsage: HID_USAGE_DIGITIZER_TOUCH_PAD,
-            dwFlags: RIDEV_REMOVE,
-            hwndTarget: HWND::default(),
-        };
+        let devices = raw_input_devices(HWND::default(), RIDEV_REMOVE);
         unsafe {
-            let _ = RegisterRawInputDevices(&[device], size_of::<RAWINPUTDEVICE>() as u32);
+            let _ = RegisterRawInputDevices(&devices, size_of::<RAWINPUTDEVICE>() as u32);
             let _ = DestroyWindow(self.window);
         }
     }
+}
+
+#[derive(Default)]
+struct MouseBoost {
+    source: Option<(isize, u8)>,
+    remainder: [f64; 2],
+}
+
+impl MouseBoost {
+    fn extra_movement(&mut self, handle: HANDLE, delta: [i32; 2], level: u8) -> [i32; 2] {
+        let source = (handle.0 as isize, level);
+        if self.source.replace(source) != Some(source) {
+            self.remainder = [0.0; 2];
+        }
+        scaled_movement(
+            delta.map(f64::from),
+            f64::from(level) / 2.0,
+            &mut self.remainder,
+        )
+    }
+}
+
+#[derive(Default)]
+struct CursorBoost {
+    previous: Option<(Contact, u32, u8)>,
+    remainder: [f64; 2],
+}
+
+impl CursorBoost {
+    fn extra_movement(&mut self, contact: Option<Contact>, time: u32, level: u8) -> [i32; 2] {
+        let Some(contact) = contact.filter(|_| level != 0) else {
+            *self = Self::default();
+            return [0; 2];
+        };
+        let previous = self.previous.replace((contact, time, level));
+        let Some((previous, _, _)) = previous.filter(|(previous, last_time, last_level)| {
+            previous.id == contact.id
+                && time.wrapping_sub(*last_time) <= CONTACT_TIMEOUT_MS
+                && *last_level == level
+        }) else {
+            self.remainder = [0.0; 2];
+            return [0; 2];
+        };
+
+        // Contact coordinates use the touchpad height as the common unit for both axes.
+        let scale = f64::from(level) * BOOST_PIXELS_PER_PAD_HEIGHT;
+        let delta = [contact.x - previous.x, contact.y - previous.y];
+        scaled_movement(delta, scale, &mut self.remainder)
+    }
+}
+
+fn scaled_movement(delta: [f64; 2], scale: f64, remainder: &mut [f64; 2]) -> [i32; 2] {
+    std::array::from_fn(|axis| {
+        let pixels = delta[axis] * scale + remainder[axis];
+        let whole = pixels as i32;
+        remainder[axis] = pixels.fract();
+        whole
+    })
 }
 
 struct TouchpadDevice {
@@ -172,6 +354,7 @@ struct TouchpadDevice {
     count_collection: u16,
     fingers: Vec<Finger>,
     gesture: Swipe,
+    cursor_boost: CursorBoost,
 }
 
 struct Finger {
@@ -245,10 +428,17 @@ impl TouchpadDevice {
             count_collection,
             fingers,
             gesture: Swipe::default(),
+            cursor_boost: CursorBoost::default(),
         })
     }
 
-    fn read_report(&mut self, report: &mut [u8]) -> i32 {
+    fn read_report(
+        &mut self,
+        report: &mut [u8],
+        over_taskbar: bool,
+        time: u32,
+        boost_level: u8,
+    ) -> (i32, [i32; 2]) {
         let descriptor = PHIDP_PREPARSED_DATA(self.descriptor.as_ptr() as isize);
         let Some(count) = usage_value(
             descriptor,
@@ -257,13 +447,23 @@ impl TouchpadDevice {
             HID_USAGE_PAGE_DIGITIZER,
             CONTACT_COUNT,
         ) else {
-            return 0;
+            return (0, [0; 2]);
         };
-        if count == 2 || (count == 0 && self.gesture.pending.is_some()) {
-            let mut slots = self
-                .fingers
-                .iter()
-                .filter(|finger| finger.report_id == report[0]);
+        let report_id = report[0];
+        let mut slots = self
+            .fingers
+            .iter()
+            .filter(|finger| finger.report_id == report_id);
+        let contact = if boost_level != 0 && count == 1 {
+            slots.find_map(|finger| finger.contact(descriptor, report))
+        } else {
+            None
+        };
+        let movement = self.cursor_boost.extra_movement(contact, time, boost_level);
+        if !over_taskbar {
+            return (0, movement);
+        }
+        let steps = if count == 2 || (count == 0 && self.gesture.pending.is_some()) {
             let first = slots.next();
             let second = slots.next();
             let contacts = [first, second]
@@ -272,7 +472,8 @@ impl TouchpadDevice {
         } else {
             self.gesture = Swipe::default();
             0
-        }
+        };
+        (steps, movement)
     }
 }
 
@@ -310,7 +511,7 @@ fn usage_value(
 }
 
 impl Finger {
-    fn contact(&self, descriptor: PHIDP_PREPARSED_DATA, report: &mut [u8]) -> Option<Contact> {
+    fn is_confident_contact(&self, descriptor: PHIDP_PREPARSED_DATA, report: &mut [u8]) -> bool {
         let mut buttons = [0; 16];
         let mut count = buttons.len() as u32;
         let status = unsafe {
@@ -324,11 +525,14 @@ impl Finger {
                 report,
             )
         };
-        let buttons = buttons.get(..count as usize)?;
-        if status != HIDP_STATUS_SUCCESS
-            || !buttons.contains(&HID_USAGE_DIGITIZER_TIP_SWITCH)
-            || !buttons.contains(&CONFIDENCE)
-        {
+        status == HIDP_STATUS_SUCCESS
+            && buttons.get(..count as usize).is_some_and(|buttons| {
+                buttons.contains(&HID_USAGE_DIGITIZER_TIP_SWITCH) && buttons.contains(&CONFIDENCE)
+            })
+    }
+
+    fn contact(&self, descriptor: PHIDP_PREPARSED_DATA, report: &mut [u8]) -> Option<Contact> {
+        if !self.is_confident_contact(descriptor, report) {
             return None;
         }
         let id = usage_value(
@@ -450,6 +654,74 @@ mod tests {
     #[test]
     fn registers_a_background_input_window() {
         let _input = TouchpadInput::new().expect("register background touchpad input");
+    }
+
+    #[test]
+    fn the_same_touchpad_stroke_travels_farther_at_higher_boost_levels() {
+        for level in 0..=MAX_CURSOR_BOOST {
+            let mut boost = CursorBoost::default();
+            assert_eq!(
+                boost.extra_movement(Some(contact(1, 0.25, 0.5)), 10, level),
+                [0, 0]
+            );
+            let expected = i32::from(level) * 50;
+            assert_eq!(
+                boost.extra_movement(Some(contact(1, 0.375, 0.375)), 20, level),
+                [expected, -expected]
+            );
+        }
+    }
+
+    #[test]
+    fn cursor_boost_carries_fractional_movement() {
+        let mut boost = CursorBoost::default();
+        for packet in 0..=3 {
+            let distance = f64::from(packet) / 1024.0;
+            let expected = i32::from(packet == 3);
+            let sample = contact(1, 0.5 + distance, 0.5 - distance);
+            assert_eq!(
+                boost.extra_movement(Some(sample), packet * 10, 1),
+                [expected, -expected]
+            );
+        }
+    }
+
+    #[test]
+    fn the_same_mouse_format_motion_grows_at_each_touchpad_boost_level() {
+        let mut boost = MouseBoost::default();
+        for level in 0..=MAX_CURSOR_BOOST {
+            let expected = i32::from(level) * 6;
+            assert_eq!(
+                boost.extra_movement(HANDLE::default(), [12, -12], level),
+                [expected, -expected],
+            );
+        }
+    }
+
+    #[test]
+    fn prefers_native_mouse_motion_without_counting_the_same_hid_motion() {
+        let mut source = MotionSource::default();
+        assert_eq!(source.from_hid([5, -2], 10), [0, 0]);
+        source.saw_mouse(20);
+        assert_eq!(source.from_hid([5, -2], 50), [0, 0]);
+        assert_eq!(source.from_hid([3, -1], 110), [0, 0]);
+        assert_eq!(source.from_hid([4, -2], 142), [7, -3]);
+    }
+
+    #[test]
+    fn cursor_boost_restarts_after_contact_level_or_timing_changes() {
+        let mut boost = CursorBoost::default();
+        let initial = Some(contact(1, 0.25, 0.5));
+        let next = Some(contact(1, 0.375, 0.375));
+        assert_eq!(boost.extra_movement(initial, 10, 3), [0, 0]);
+        assert_eq!(boost.extra_movement(None, 20, 3), [0, 0]);
+        assert_eq!(boost.extra_movement(next, 30, 3), [0, 0]);
+        assert_eq!(boost.extra_movement(initial, 40, 1), [0, 0]);
+        assert_eq!(boost.extra_movement(next, 200, 1), [0, 0]);
+        assert_eq!(
+            boost.extra_movement(Some(contact(2, 0.25, 0.5)), 210, 1),
+            [0, 0]
+        );
     }
 
     fn contact(id: u32, x: f64, y: f64) -> Contact {

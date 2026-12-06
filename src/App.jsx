@@ -1,23 +1,39 @@
-import { useState, useEffect, useRef } from 'react';
+import { useState, useEffect, useRef, useCallback } from 'react';
 import { Volume2, VolumeX, Settings, X, Minus, Plus, HelpCircle, MousePointer2, MousePointerClick } from 'lucide-react';
 import { volumeApi } from './tauri';
 
+const TOUCHPAD_BOOST_LEVELS = ['オフ', '弱', '中', '強'];
+const VIEW_SIZES = {
+  osd: { width: 300, height: 80 },
+  settings: { width: 320, height: 384 },
+  help: { width: 320, height: 380 },
+};
+
 function App() {
-  const OSD_SIZE = { width: 300, height: 80 };
-  const SETTINGS_SIZE = { width: 320, height: 280 };
-  const HELP_SIZE = { width: 320, height: 380 };
   const [volume, setVolume] = useState(50);
   const [isMuted, setIsMuted] = useState(false);
   const [activeView, setActiveView] = useState('osd'); // 'osd', 'settings', 'help'
   const [step, setStep] = useState(2);
+  const [touchpadBoost, setTouchpadBoost] = useState(0);
+  const [savingBoost, setSavingBoost] = useState(false);
+  const [boostSaveError, setBoostSaveError] = useState(false);
 
   const barRef = useRef(null);
+
+  const toggleView = useCallback((viewName) => {
+    setActiveView(viewName);
+    const { width, height } = VIEW_SIZES[viewName];
+    volumeApi.resizeWindow(width, height);
+  }, []);
 
   useEffect(() => {
     const unlisten = [];
     volumeApi.getVolume().then(v => setVolume(Math.round(v)));
     volumeApi.getMute().then(m => setIsMuted(m));
-    volumeApi.getSettings().then(s => setStep(s.step || 2));
+    volumeApi.getSettings().then(s => {
+      setStep(s.step || 2);
+      setTouchpadBoost(s.touchpadBoost);
+    });
 
     volumeApi.onVolumeUpdated((newVolume) => {
         setVolume(newVolume);
@@ -36,7 +52,7 @@ function App() {
       }).then(unsubscribe => unlisten.push(unsubscribe));
 
     return () => unlisten.forEach(unsubscribe => unsubscribe());
-  }, []);
+  }, [toggleView]);
 
   const handleVolumeChange = (clientX) => {
     if (!barRef.current) return;
@@ -61,18 +77,23 @@ function App() {
     handleVolumeChange(e.clientX);
   };
 
-  function toggleView(viewName) {
-    setActiveView(viewName);
-    const size = viewName === 'osd'
-      ? OSD_SIZE
-      : viewName === 'help' ? HELP_SIZE : SETTINGS_SIZE;
-    volumeApi.resizeWindow(size.width, size.height);
-  }
-
   const updateStep = (newStep) => {
     const s = Math.max(1, Math.min(10, newStep));
     setStep(s);
     volumeApi.setSetting('step', s);
+  };
+
+  const updateTouchpadBoost = async (level) => {
+    setSavingBoost(true);
+    setBoostSaveError(false);
+    try {
+      const settings = await volumeApi.setSetting('touchpadBoost', level);
+      setTouchpadBoost(settings.touchpadBoost);
+    } catch {
+      setBoostSaveError(true);
+    } finally {
+      setSavingBoost(false);
+    }
   };
 
   return (
@@ -179,6 +200,26 @@ function App() {
                 </div>
                 <p className="text-[10px] text-white/30 italic">Determines how much the volume changes per scroll/keypress.</p>
               </div>
+
+              <fieldset className="flex flex-col gap-2" disabled={savingBoost} aria-describedby="touchpad-boost-description">
+                <legend className="mb-2 text-xs font-bold text-white/80">タッチパッドの移動距離</legend>
+                <div className="grid grid-cols-4 gap-1 rounded-xl border border-white/10 bg-white/5 p-1">
+                  {TOUCHPAD_BOOST_LEVELS.map((label, level) => (
+                    <button
+                      key={label}
+                      type="button"
+                      aria-pressed={touchpadBoost === level}
+                      onClick={() => updateTouchpadBoost(level)}
+                      className="rounded-lg px-2 py-2 text-xs font-bold text-white/60 hover:bg-white/10 focus-visible:outline-2 focus-visible:outline-indigo-400 aria-pressed:bg-indigo-500/30 aria-pressed:text-white disabled:opacity-60"
+                    >
+                      {label}
+                    </button>
+                  ))}
+                </div>
+                <p id="touchpad-boost-description" className="text-[11px] text-white/50">
+                  {boostSaveError ? <span role="alert" className="text-red-300">設定を保存できませんでした。</span> : 'オフは等倍。常駐中は弱・中・強の順に、高精度タッチパッドの移動距離が増えます。'}
+                </p>
+              </fieldset>
             </div>
 
             <div className="pt-4 border-t border-white/10 text-[10px] text-center text-white/20">
