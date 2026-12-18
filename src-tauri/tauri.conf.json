@@ -19,8 +19,10 @@
         "resizable": false,
         "maximizable": false,
         "decorations": false,
+        "shadow": false,
         "transparent": true,
         "alwaysOnTop": true,
+        "focus": false,
         "skipTaskbar": true,
         "visible": false
       }

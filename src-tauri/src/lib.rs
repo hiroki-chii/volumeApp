@@ -1,3 +1,4 @@
+mod frameless;
 mod touchpad;
 
 use std::{
@@ -224,14 +225,6 @@ fn set_window_bounds(
     } else {
         EDGE_MARGIN as f64
     };
-    // Re-apply these flags on every resize/show cycle. Windows can restore the native
-    // non-client frame after a DPI or monitor transition even when the initial config is frameless.
-    window
-        .set_decorations(false)
-        .map_err(|error| error.to_string())?;
-    window
-        .set_shadow(false)
-        .map_err(|error| error.to_string())?;
     // Monitor bounds and window placement use physical desktop pixels. Size the window
     // using the target monitor's DPI so moving from another monitor cannot leave the
     // placement calculation based on the previous monitor's scale.
@@ -513,6 +506,7 @@ fn open_settings(app: &AppHandle) {
     let _ = app.emit("open-settings", ());
     if let Ok(window) = main_window(app) {
         let _ = window.show();
+        let _ = window.set_focus();
     }
 }
 
@@ -553,11 +547,7 @@ pub fn run() {
                 .build(app)?;
 
             let window = main_window(&handle)?;
-            // Enforce a frameless transparent window at runtime as well as in tauri.conf.json.
-            // This prevents a stale/native title bar from becoming visible as transparent space
-            // above the OSD on Windows.
-            window.set_decorations(false)?;
-            window.set_shadow(false)?;
+            frameless::install(window.hwnd()?)?;
             let focus_handle = handle.clone();
             window.on_window_event(move |event| {
                 if matches!(event, WindowEvent::Focused(false)) {
